@@ -1,28 +1,129 @@
-# Krikbuzz Live — learning starter
+# Krikbuzz Live
 
-A local, runnable simulated cricket match centre built with React, TypeScript, Express, native WebSocket protocol (via `ws`) and Node 24 SQLite. **This is a learning baseline, not a completed contest submission.** Read the implementation and complete the integration exercises before attesting to authorship or claiming all requirements.
+A real-time, mobile-first cricket match centre for an always-live simulated T20 match. It combines a React interface, an Express API, native WebSockets, persistent SQLite storage, predictive fan engagement and Groq-assisted match intelligence.
 
-## Quick start (Windows PowerShell)
+**Live demo:** https://krikbuzzlive-production-bc0a0da2.up.railway.app
 
-Requirements: Node.js 24+, npm, Git (optional for local run).
+**Repository:** https://github.com/vikas967/Krikbuzz_live
 
-1. Extract the ZIP, open the extracted `krikbuzz-live` folder in VS Code, then open its terminal.
-2. Run these commands:
+> This is a simulated cricket match with fictional players, not a real-world cricket data feed. The project was developed with AI assistance, documented in [AI_USAGE.md](AI_USAGE.md).
+
+## Highlights
+
+- Always-live demo match at approximately one delivery every two seconds.
+- Sequenced ball storage, live scorecard, legal-ball overs, extras, wickets and run rate.
+- Native WebSocket broadcasting and ordered replay after reconnect.
+- JWT authentication, bcrypt password hashing and server-enforced fan/admin roles.
+- Next-over predictions with duplicate protection, server-side locking, scoring and live leaderboard.
+- Persistent fan chat, rate limiting and Groq-assisted moderation.
+- Ask the Match: AI intent classification followed by deterministic calculation from stored match facts.
+- Cached Groq-generated commentary templates selected from actual ball outcomes, with a deterministic fallback. AI generation never blocks the delivery transaction.
+- Responsive React UI and a single deployed service serving frontend and backend.
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Frontend | React, TypeScript, Vite, CSS |
+| Backend | Node.js 24+, Express |
+| Realtime | Native WebSocket protocol using ws |
+| Persistence | SQLite via node:sqlite, WAL mode |
+| Security | JWT HS256, bcryptjs, server-side role checks |
+| AI | Groq Chat Completions API, openai/gpt-oss-20b |
+| Deployment | Dockerfile, Railway, mounted persistent storage |
+| Testing | Node test runner, HTTP contract and WebSocket load tests |
+
+## Quick start
+
+Requirements: Node.js 24 or later, npm and Git.
+
+Clone the repository or open the downloaded source folder.
 
 ```powershell
+git clone https://github.com/vikas967/Krikbuzz_live.git
+cd Krikbuzz_live
 npm ci
 npm run setup
 npm run build
 npm start
 ```
 
-3. Open http://localhost:3000. The simulator starts automatically with a ball every 2 seconds. The database is created at `data/krikbuzz.sqlite`.
-4. Sign up as a fan from the UI. For local admin testing, `npm run setup` prints the generated password for `admin@local.test` and stores it in the private `.env` file. Keep that file out of Git. The setup command never overwrites an existing .env.
-5. If port 3000 is already in use, change PORT in .env and open that port instead.
+Open http://localhost:3000. The simulator and frontend start in the same process. The setup command generates a local JWT secret and development admin credentials and creates a private .env file without overwriting an existing one.
 
-For separate frontend development, run `npm run dev` in one terminal (backend, port 3000), then `npm run dev:client` in another (Vite, typically port 5173). Vite proxies /api and /ws to port 3000. For another backend port, edit vite.config.js or use the single-server production build.
+To enable the actual Groq integration, set GROQ_API_KEY and GROQ_MODEL in that private .env file, then restart. Without a key, deterministic Q&A, moderation fallback and commentary remain available. An invalid or unavailable provider can temporarily reject chat requests; ball delivery continues.
 
-## Tests
+For separate frontend development, use two terminals:
+
+```powershell
+npm run dev
+```
+
+```powershell
+npm run dev:client
+```
+
+Vite proxies /api and /ws to the backend on port 3000. The production build is served directly by Express.
+
+## Environment
+
+Copy .env.example or use npm run setup. Never commit .env, credentials or SQLite database files. Keep provider secrets on the backend; do not expose them through Vite variables.
+
+| Variable | Description |
+|---|---|
+| HOST | 127.0.0.1 locally; 0.0.0.0 in the container |
+| PORT | HTTP/WebSocket port, default 3000 |
+| DATABASE_PATH | Local ./data/krikbuzz.sqlite; deployed /app/data/krikbuzz.sqlite |
+| JWT_SECRET | Random secret of at least 32 characters |
+| ADMIN_EMAIL, ADMIN_PASSWORD | Optional initial admin seed; use private strong credentials |
+| SIM_INTERVAL_MS | Delivery interval, default 2000 |
+| SIM_ENABLED | true by default; false disables the background simulator |
+| GROQ_API_KEY | Optional Groq provider key; required for live AI functions |
+| GROQ_MODEL | openai/gpt-oss-20b |
+| DATABASE_URL, REDIS_URL | Reserved placeholders; PostgreSQL and Redis are not connected |
+| VITE_API_URL, VITE_WS_URL | Optional separate frontend API and WS origins; leave unset for same-origin deployment |
+
+## Test accounts
+
+- Fan: register any new valid email and a password of at least eight characters from the website. A shared public account is not preseeded.
+- Local admin: npm run setup prints a generated password for admin@local.test. Inspect your private .env locally if needed.
+- Deployed admin: if required, set ADMIN_EMAIL and ADMIN_PASSWORD as private deployment variables. The API only grants admin access to seeded admin accounts. Do not disclose admin credentials in a public repository.
+
+## API contract
+
+Match id: **demo**. All POST bodies are JSON. Protected endpoints use the Authorization: Bearer <token> header. Over numbers in requests are one-based (1–20); innings are 1 or 2.
+
+| Method and endpoint | Authentication | Input | Response |
+|---|---|---|---|
+| GET /api/health | None | — | {"status":"ok"} |
+| POST /api/auth/signup | None | email, password, name | token, user |
+| POST /api/auth/login | None | email, password | token, user |
+| GET /api/matches | None | — | matches |
+| GET /api/matches/:id/balls?since=0 | None | Last sequence | balls, ordered ascending |
+| WS /ws?matchId=demo&since=0 | None | Last sequence | type:"ball", seq, ball fields |
+| POST /api/matches/:id/predictions | Bearer | innings, over, bucket | prediction |
+| GET /api/matches/:id/leaderboard | None | — | leaderboard |
+| POST /api/matches/:id/chat | Bearer | text | message |
+| GET /api/matches/:id/chat | None | — | messages |
+| POST /api/matches/:id/ask | None | question | answer |
+| POST /api/matches/:id/simulate | Admin bearer | optional outcome | ball |
+
+Prediction buckets: 0-5, 6-10, 11+. Exact bucket earns 10 points and an adjacent bucket earns 3. A pick is locked as soon as the first delivery of its over begins, including a wide.
+
+Additional WebSocket message types: chat and leaderboard. A ball payload includes commentarySource ("ai-template" or "rules-fallback") for transparency.
+
+## API smoke tests (PowerShell)
+
+```powershell
+$base = 'https://krikbuzzlive-production-bc0a0da2.up.railway.app'
+Invoke-RestMethod "$base/api/health"
+Invoke-RestMethod "$base/api/matches"
+Invoke-RestMethod "$base/api/matches/demo/balls?since=0"
+Invoke-RestMethod "$base/api/matches/demo/leaderboard"
+```
+
+For a long-running match, use the latest known sequence instead of requesting the full history from zero.
+
+## Testing
 
 ```powershell
 npm run build
@@ -30,85 +131,49 @@ npm test
 npm run test:load
 ```
 
-See [TEST_REPORT.md](TEST_REPORT.md) for observed results and limitations. Unit/integration tests use isolated temporary databases and a random local HTTP port. They do not change your demo database. The load script opens 50 real local WebSocket connections and measures delivery across all of them. The browser checklist is in [docs/VERIFY_UI.md](docs/VERIFY_UI.md).
+The automated suite uses isolated databases and local ephemeral ports; it exercises the deterministic AI fallback when no provider key is set.
 
-## Environment / external connections
+Observed verification on 26 December 2026:
 
-The local build needs no cloud accounts, because SQLite persists all data and the frontend is served by Express on the same origin.
-
-| Variable | Purpose | Required now? |
-|---|---|---|
-| JWT_SECRET | Random secret for JWT HS256 signing | Yes, generated by setup |
-| PORT | HTTP and WebSocket port | Default 3000 |
-| HOST | Bind address | Default 127.0.0.1; set 0.0.0.0 on a host |
-| DATABASE_PATH | SQLite file on persistent storage | Default ./data/krikbuzz.sqlite |
-| ADMIN_EMAIL / ADMIN_PASSWORD | Optional initial admin credentials | Local setup generates them |
-| SIM_INTERVAL_MS | Simulator interval in ms (100–3000) | Default 2000 |
-| SIM_ENABLED | false disables the auto simulator for testing | Default true |
-| GROQ_API_KEY / GROQ_MODEL | Reserved for actual LLM adapter | Not connected yet |
-| DATABASE_URL | Reserved for optional PostgreSQL migration | Not used in this starter |
-| REDIS_URL | Reserved for optional multi-instance pub/sub | Not used in this starter |
-| VITE_API_URL / VITE_WS_URL | Optional frontend HTTP origin and WS origin at build time | Leave unset for same-origin hosting |
-
-Do not send API keys in chat or commit them. Only the backend should read AI secrets. No paid services are necessary for the local demo. The .env example intentionally contains blanks, not credentials. A real public deployment requires a host with persistent storage, WebSocket upgrades and continuous processes. If using a platform with an ephemeral filesystem, SQLite storage will disappear on restart unless its data directory is mounted on a persistent volume.
-
-## Required contract
-
-Match ID is always `demo`. JSON content type on POST. For protected endpoints use `Authorization: Bearer <token>`.
-
-| Method and path | Auth | Request body / query | Response |
-|---|---|---|---|
-| GET /api/health | None | — | {status:"ok"} |
-| POST /api/auth/signup | None | {email,password,name} | {token,user} |
-| POST /api/auth/login | None | {email,password} | {token,user} |
-| GET /api/matches | None | — | {matches:[...]} |
-| GET /api/matches/:id/balls | None | ?since=0 | {balls:[...]} |
-| WS /ws | None | ?matchId=demo&since=0 | {type:"ball",seq,...} |
-| POST /api/matches/:id/predictions | Fan/admin | {innings,over,bucket} | {prediction} |
-| GET /api/matches/:id/leaderboard | None | — | {leaderboard:[...]} |
-| POST /api/matches/:id/chat | Fan/admin | {text} | {message} |
-| GET /api/matches/:id/chat | None | — | {messages:[...]} |
-| POST /api/matches/:id/ask | None | {question} | {answer:"..."} |
-| POST /api/matches/:id/simulate | Admin | {} or {outcome:{batRuns:4}} | {ball} |
-
-`innings` is 1 or 2; `over` is one-based 1–20 (document this assumption since the problem statement does not specify indexing). `seq` is a global, monotonically increasing integer for the demo across innings and match cycles. The WS also emits `{type:"chat",message}` and `{type:"leaderboard",leaderboard}`.
-
-## Example requests
-
-From PowerShell:
-
-```powershell
-Invoke-RestMethod http://localhost:3000/api/health
-Invoke-RestMethod http://localhost:3000/api/matches
-Invoke-RestMethod http://localhost:3000/api/matches/demo/balls?since=0
-$body = @{email="fan@example.test";password="my-local-pass";name="Fan"} | ConvertTo-Json
-$account = Invoke-RestMethod http://localhost:3000/api/auth/signup -Method Post -ContentType "application/json" -Body $body
-$account.user
-```
-
-## Feature status
-
-| Area | Local starter status |
+| Check | Result |
 |---|---|
-| M1: auth and roles | bcrypt, JWT expiration, role lookup from database, server-enforced admin |
-| M2: live feed | persistent sequenced deliveries, demo looping, basic T20 score and extras |
-| M3: real time | single-process hub, ordered replay, local 50-client test |
-| M4: predictions | one per user per cycle/innings/over, before first delivery, scoring on complete over |
-| M5: chat | persistent messages, live broadcast, stored 5/10s rate limit; limited local word filter only — **LLM moderation unfinished** |
-| M6: AI | deterministic commentary and stats queries only — **actual LLM commentary and QA unfinished** |
-| M7: product quality | responsive React UI with basic loading/error/accessibility states; browser test not completed |
-| G1 / G2 / bonuses | Redis, LLM innings summary, push, offline PWA and voice exercises not implemented |
+| Production build | PASS |
+| Local unit/contract tests | 11/11 passed |
+| Local WebSocket test | 50 clients × 10 balls; 500/500 deliveries |
+| Local maximum measured batch delivery | 25.1 ms |
+| Local reconnect replay | 10 clients recovered three missed balls |
+| Public HTTP health, matches, balls, leaderboard, HTML | PASS |
+| Public WebSocket short test | 50 clients × 3 balls; 150/150 deliveries |
+| Public maximum timestamp-to-receive delay | 197.4 ms (observed short test, not an SLA) |
+| Public reconnect | Sequence 195 → 196, 197, 198, 199 in order |
 
-## Work for you to complete
+See [TEST_REPORT.md](TEST_REPORT.md) for methodology, limits and unverified items.
 
-1. Implement actual provider integration, test grounded commentary and moderation (see [docs/AI_INTEGRATION.md](docs/AI_INTEGRATION.md)).
-2. Improve cricket rules (free hits, byes/leg-byes, run-outs, incomplete-over prediction resolution) and clarify the evaluator's expected behavior. Add tests for each.
-3. Harden auth and abuse protection (signup/login/request throttling, origin/CORS, security headers, safe logging, use an appropriate token storage strategy).
-4. For a public demo, choose a reliable always-on deployment with persistent disk, or migrate to Postgres and add Redis. Load-test against the deployed URL with permission, and test multiple browsers and mobile.
-5. Implement bonus features only after mandatory features pass. Update feature status, README, and your AI usage log honestly. Keep commit history of your own work.
+## Feature status and known limitations
 
-### Test logins
+| Requirement | Status |
+|---|---|
+| M1 | Implemented: fan/admin auth, JWT, password hashing and admin checks |
+| M2 | Implemented: sequenced demo, ball storage, score and legal-ball overs |
+| M3 | Implemented: replay and fan-out; verified with local and short deployed 50-client tests |
+| M4 | Implemented: prediction locks, uniqueness, completed-over scoring, live leaderboard. Partial final overs are not scored. |
+| M5 | Implemented: chat and rate limit, local filter plus Groq classifier; fail-closed 503 on provider failures |
+| M6 | Implemented in a quota-efficient form: cached AI-generated outcome templates plus fallback, and AI-assisted intent routing with backend facts. Not a fresh LLM generation on every ball. |
+| M7 | Responsive UI with basic accessibility and error states; full automated cross-browser/a11y validation not completed |
+| G1/G2 and bonus | Redis multi-instance scaling, innings AI summaries, PWA, push and voice not implemented |
 
-No shared production passwords. Local admin is generated by `npm run setup`; read credentials in your local `.env`. Fans create their own account through sign-up. If setting a deployed test account for evaluators, use separate scoped credentials; do not expose admin access publicly.
+Additional trade-offs: single Node process and SQLite writer; simulation simplifies some cricket rules; unbounded replay history must be optimized for long-running high-traffic deployment; localStorage bearer token and login/request throttling need further security hardening. The Groq free quota can affect Q&A and moderation, so provider availability is not guaranteed.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md), [AI_USAGE.md](AI_USAGE.md) and [TEST_REPORT.md](TEST_REPORT.md).
+## Deployment
+
+Dockerfile builds the React frontend and starts Express. The Railway service uses one instance, port 3000, and a volume mounted at /app/data for both SQLite and the commentary cache (configured by the project operator). Runtime secrets are supplied via Railway variables, not Git.
+
+The trial and its 0.5 GB storage limit are not a guarantee of availability through 31 January. A continuous 2-second simulator produces approximately 43,200 records per day; monitor usage, database size, credit balance and service uptime. Arrange sufficient storage and an adequate hosting plan before relying on the locked submission URL. The persistent volume mounting configuration is operator-confirmed; production restart persistence has not been independently retested.
+
+## Documentation
+
+- [Architecture and scalability trade-offs](ARCHITECTURE.md)
+- [AI integration and grounding](docs/AI_INTEGRATION.md)
+- [Test report](TEST_REPORT.md)
+- [Browser verification checklist](docs/VERIFY_UI.md)
+- [AI assistance log](AI_USAGE.md)
