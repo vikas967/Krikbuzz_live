@@ -1,66 +1,103 @@
-# Architecture (learning starter, single instance)
+# Krikbuzz Live — Architecture
+
+## High-level system
 
 ```mermaid
 flowchart TD
-  Browser[React browser] -->|HTTP REST| API[Express API]
-  Browser <-->|Native WebSocket /ws| Hub[ws match hub]
-  Simulator[2s timer / admin simulation] --> Delivery[Delivery transaction]
-  API --> DB[(SQLite / persistent disk)]
-  Delivery -->|Commit ball + state + points| DB
-  Delivery -->|after commit| Hub
-  API --> Grounding[Deterministic stats and moderation]
-  Grounding --> DB
-  Grounding -. Future async AI adapter .-> LLM[LLM provider]
+  Browser["React web client"] -->|REST: auth, predictions, chat, ask| API["Express API"]
+  Hub["Native WebSocket hub"] <-->|Ordered ball, chat and leaderboard events| Browser
+  Sim["2s simulator / admin simulation"] --> Tx["Delivery transaction"]
+  API --> DB[("SQLite: users, balls, state, predictions, chat")]
+  Tx -->|Commit sequence, state, points| DB
+  Tx -->|Broadcast after commit| Hub
+  API --> Q["AI intent router and moderation"]
+  Q <-->|Constrained prompt and output| Groq["Groq LLM"]
+  Q --> Facts["Deterministic stats and validation"]
+  Facts --> DB
+  Groq -. Asynchronous startup generation .-> Bank["Validated commentary cache"]
+  Bank --> Tx
+  DB --- Disk["Railway volume /app/data"]
+  Bank --- Disk
 ```
+
+The frontend and API share one origin. A single Node.js process runs the simulator, the REST API and the match hub. SQLite in WAL mode stores committed data; the configured persistent volume holds the database and commentary cache. The Dockerfile builds the React client before starting the server.
 
 ## Data model
 
-- users: id, unique email, display name, password_hash, role; signup always makes fan.
-- match_state: match id and JSON aggregate (current cycle, innings, runs, wickets, legal balls and last sequence).
-- balls: unique (match_id, seq); cycle, innings, one-based over, complete immutable JSON payload.
-- predictions: unique (match_id, cycle, user_id, innings, over_no); bucket and nullable points.
-- chat: match_id, user_id, text, created_at; indexed by user_id and timestamp.
-- SQLite WAL mode; all delivery creation/scoring runs synchronously inside BEGIN IMMEDIATE. A sequence is allocated from persistent aggregate state, written together with the ball, and published only after commit. Never reset sequence on innings/match restart.
+| Table | Core fields / constraints |
+|---|---|
+| users | id, unique email, name, password_hash, role (fan/admin) |
+| match_state | id, aggregate state_json including cycle, innings, runs, wickets, legal balls and last seq |
+| balls | match_id + seq primary key, cycle, innings, over_no, delivery payload JSON |
+| predictions | unique match_id + cycle + user_id + innings + over_no; bucket, nullable points |
+| chat | id, match_id, user_id, text, created_at; user/time index |
 
-## Replay protocol
+A sequence is allocated from the persistent match state. BEGIN IMMEDIATE ensures the ball, score and any completed-over prediction points are committed together before broadcasting. Sequence numbers never intentionally reset at innings or match transitions. Match ID is demo. Over numbers in the prediction API are one-based.
 
-1. Client loads recent balls and current snapshot.
-2. Client opens /ws?matchId=demo&since=<last accepted seq>.
-3. A single event-loop callback reads and sends all rows with seq greater than since ordered ascending, then adds the socket to the live subscriber set.
-4. Because the simulator's synchronous transaction and the replay-registration callback cannot interleave in this process, there is no replay/live gap. WebSocket preserves send order.
-5. Browser ignores any message with seq <= lastSeq, reconnects after a short delay, and requests missed deliveries. Chat and leaderboard refresh separately on reconnect.
-6. WebSocket heartbeat checks connection liveness, and clients with excessive buffered bytes are terminated so they can reconnect.
+## Scorecard and simulator
 
-## Predictions
+- The automatic match generates a delivery every approximately two seconds.
+- The simulation advances runs, wickets, batter selection and legal-ball count, with wides and no-balls excluded from legal balls.
+- Overs are displayed as completed overs and remaining balls, not decimal fractions. Run rate = runs × 6 / legal balls.
+- Innings end after 120 legal balls, 10 wickets or a successful chase (second innings); the next cycle restarts the match while retaining the global sequence.
+- Cricket rules are simplified: free hits, byes/leg-byes and detailed run-out rules are not comprehensively modeled.
 
-Prediction request is allowed for the next unopened over. If an over is already in progress (including a first wide), use the next over. Over numbers are one-based; cycle is server-selected. The unique database constraint rejects duplicate picks. Scoring on completion of six legal balls sums all delivery runs, including extras. Exact bucket = 10, adjacent = 3, other = 0. Points are updated only if null. Leaderboard is scoped to the current match cycle. Partial last overs remain unscored in this baseline; decide a policy and test it before submission.
+## Ordered replay and real-time fan-out
 
-## Ball rules
+1. The browser fetches a current snapshot and recent balls.
+2. It opens /ws?matchId=demo&since=<last accepted seq>.
+3. The hub reads and sends committed rows after since in ascending sequence order.
+4. It adds the connection to the live subscriber set in the same synchronous JavaScript execution turn. The simulator cannot interleave its commit between replay and registration on this single instance.
+5. Future balls are broadcast only after committing their database records.
+6. The client remembers its highest accepted seq, ignores duplicates, and reconnects after network failure. Chat and leaderboard state refresh separately.
+7. The hub uses heartbeat/pong checks and disconnects excessively buffered sockets so clients can reconnect and replay.
 
-A T20 innings ends at 120 legal balls, 10 wickets, or successful chase. Wides and no-balls increment runs and seq but not legal balls. Score over notation is quotient.remainder, not a decimal. Run rate = runs × 6 / legal balls. Simulated batsmen and outcomes simplify real cricket rules. This is deliberately a simulated match with fictional player names, not real-world live scores.
+Large backlog replay currently loads rows into memory and sends them synchronously. This is correct for the tested scale but not an optimal approach for millions of stored balls.
 
-## AI grounding
+## Predictions and leaderboard
 
-The local baseline does not use an LLM. server/ai.js implements rule-based commentary from a single ball, simple SQL-backed data selection and stat computations, and a limited local abuse-word filter. The actual asynchronous provider, AI moderation, validation and structured grounded Q&A are user exercises. See docs/AI_INTEGRATION.md.
+The server identifies the next unopened over. A first wide locks the over just like a legal delivery because the first delivery has begun. The unique database constraint rejects duplicate predictions. A completed over is scored by summing runs including extras: exact bucket receives 10 points, adjacent bucket receives 3, other receives 0. Only unscored predictions are updated within the same delivery transaction. Leaderboard aggregates the current match cycle. A partial final over currently remains unscored; this is a documented limitation.
 
-## What breaks at 100,000 fans?
+## Authentication and chat
 
-- Single Node event loop and one machine's socket/file-descriptor/memory limits; synchronous SQLite and a very large replay can delay fan-out.
-- The server can only deliver as fast as the slowest resource; public network, browser scheduling, TLS, load balancer and upstream buffering differ from a localhost test.
-- At one ball every 2 seconds, fan-out to 100,000 fans means roughly 50,000 outgoing ball messages/sec (excluding chat, ping and leaderboard).
-- Synchronous SQLite + one process cannot coordinate multiple simulator writers. Multiple independent SQLite files would diverge.
-- Stored replay history grows continuously. Replay of a huge backlog must stream or batch efficiently and queue concurrent events safely.
-- Chat rate limiting becomes distributed; LLM rate quotas, timeouts and cost matter.
+Passwords are bcrypt-hashed, and JWTs expire after 24 hours. Signup always creates fans; the server looks up roles in the database rather than trusting client claims. Admin simulation is protected.
 
-## Proposed production changes (not implemented)
+Chat is stored and broadcast only after moderation and rate checks. The initial rate check is five stored messages per ten seconds. The service checks the rate again after the asynchronous moderation await to limit races. A local abuse filter rejects obvious abuse; with a provider key Groq classifies other messages as exactly ALLOW or BLOCK. Abuse returns HTTP 422; a malformed or unavailable provider returns HTTP 503. Without a provider key, local moderation is the fallback.
 
-1. PostgreSQL: transactional sequence allocation, unique constraints, durable outbox. Keep current snapshot; index (match_id, seq).
-2. Exactly one simulator leader per match (lease/distributed lock); publish committed outbox events to Redis Pub/Sub.
-3. Horizontally scaled WebSocket hubs. Subscribe before replay, buffer live events, replay DB up to high-water mark, deduplicate and drain buffered events in order.
-4. Redis-backed atomic rate limiting and leaderboard cache; database remains authoritative.
-5. Bound queues/backpressure; metrics on delivery latency, disconnects, missing sequences and retries. TLS and proper secrets.
-6. Background LLM queue with immutable ball facts, strict schema, timeout, circuit breaker, fallback and cost controls. Never put LLM calls in the delivery transaction.
+Further production security improvements include stronger auth throttling, limiting concurrent and total moderation/ask requests, CSP and an improved token-storage design.
 
-## Trade-offs
+## AI grounding and latency isolation
 
-No standalone Redis/Postgres dependency means quick local setup and reproducible tests; it is not a claim of production scalability. Browser bearer token is stored in localStorage for simplicity; review XSS/CSRF exposure and stronger session design. This baseline prioritizes the mandatory contract and leaves integrations and deployment for you to finish and understand.
+### Commentary
+
+On startup, the service asynchronously loads or generates an outcome-based bank (dot, single, two, three, four, six, wicket, wide, no-ball) using Groq. It accepts only bounded phrases containing the required event word and allowed vocabulary, and caches valid phrases to disk. When a ball is generated, the actual result selects the cached phrase. Player name and extra/batting runs are added from the authoritative ball data. If no validated phrase exists, deterministic commentary is used. Each ball stores commentarySource to distinguish the two cases.
+
+No outbound model request happens inside the delivery transaction, so the scoreboard and WebSocket stream do not wait on AI. The cache is a quota-efficient trade-off, not fresh generation for each delivery. The vocabulary validator reduces unsupported claims but is not a full semantic verifier.
+
+### Ask the Match
+
+Groq classifies a question into TOP_SCORER, SCORE, RUN_RATE, WICKETS, TARGET or UNKNOWN. Only allowlisted labels are accepted. The actual answer is created by deterministic code querying/calculating from stored match state and balls. No generated SQL or model-generated numeric statistics are executed or displayed. Unknown or unsupported intent is refused. If the provider is unavailable, the deterministic keyword-based fallback answers supported requests. The scope is intentionally narrow; complex or ambiguous questions are unsupported.
+
+### Moderation
+
+The chat input is passed as untrusted data to a bounded classification prompt. Only exact ALLOW/BLOCK responses are accepted. The local filter runs first, and provider failures return an error rather than broadcasting unmoderated chat. The provider timeout is eight seconds. Model quotas, prompt injection resistance, and adversarial moderation need broader tests at production scale.
+
+## What breaks first at 100,000 fans?
+
+At one delivery every two seconds, 100,000 fans require approximately 50,000 outgoing ball messages per second on average, excluding pings, chat and leaderboard traffic. The single Node process, machine memory, socket limits and outbound bandwidth become bottlenecks. SQLite is single-writer and the synchronous database/replay workload can delay the JavaScript event loop. A long-running demo grows to tens of thousands of deliveries per day, and repeatedly replaying all history becomes expensive.
+
+A production architecture would use:
+
+- PostgreSQL and a transactional outbox for durable ball storage, indexed sequences and unique predictions.
+- A single elected simulator leader per match.
+- Redis Pub/Sub or a durable event bus to distribute committed events to horizontally scaled WebSocket hubs.
+- Replay high-water mark, live-event buffering and deduplication to avoid gaps across instances.
+- Atomic distributed rate limits, cached leaderboard, observability and bounded client queues.
+- Background AI workers, budgets, quotas, validation and an explicit fallback strategy.
+- Persistent storage capacity monitoring, backups and an adequate hosting plan.
+
+These multi-instance improvements are a design proposal, not implemented in this release.
+
+## Deployment trade-offs
+
+The Railway single-instance Docker deployment uses a volume mounted at /app/data; this avoids the complexity of a separate database while demonstrating persistence locally and providing a durable mount target. The trial's credit and disk limits may be inadequate for uninterrupted availability until 31 January. The 50-client public test verified a short sample, not a sustained production-scale performance guarantee.
